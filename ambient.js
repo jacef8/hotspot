@@ -173,6 +173,7 @@ class Ambient {
     this.frameTimes = [];
     this.needsFrame = true;
     this.staticOnly = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    this.enabled = true;
     // A phone with little to spare gets half the particles in either mode.
     const cores = navigator.hardwareConcurrency || 4;
     const mem = navigator.deviceMemory || 4;
@@ -354,6 +355,16 @@ class Ambient {
     this.applyMode();
   }
 
+  // Battery saver: freeze the field on the CSS gradient and stop the GPU loop.
+  setEnabled(on) {
+    this.enabled = !!on;
+    if (!this.canvas) return;
+    this.canvas.style.display = this.enabled ? '' : 'none';
+    if (this.container) this.container.classList.toggle('has-ambient', this.enabled);
+    if (this.enabled) { this.needsFrame = true; this.start(); }
+    else this.stop();
+  }
+
   pulse(strength = 1) {
     this.pulseLevel = Math.max(this.pulseLevel, Math.max(0, Math.min(1, strength)));
     this.needsFrame = true;
@@ -370,13 +381,14 @@ class Ambient {
       heat: Math.round(this.heat * 100) / 100,
       paused: !this.running,
       frameMs: Math.round(avg * 10) / 10,
-      lowEnd: this.lowEnd
+      lowEnd: this.lowEnd,
+      enabled: this.enabled
     };
   }
 
   // ---- the loop
   start() {
-    if (this.running || this.lost || document.visibilityState === 'hidden') return;
+    if (!this.enabled || this.running || this.lost || document.visibilityState === 'hidden') return;
     this.running = true;
     this.lastFrame = 0;
     this.raf = requestAnimationFrame((t) => this.tick(t));

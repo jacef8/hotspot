@@ -22,8 +22,26 @@ class HotspotGeo {
     this.headingUpdatedAt = 0;
     this.compassStarted = false;
     this.lastErrorCode = 0;
+    this.batterySaver = false;
 
     this.checkProtocol();
+  }
+
+  setBatterySaver(on) {
+    this.batterySaver = !!on;
+    // Restart an active watch so the new accuracy and cache settings take effect.
+    if (this.watchId !== null) this.startTracking(this.onPositionUpdate, this.onError);
+  }
+
+  trackingOptions() {
+    if (this.batterySaver) {
+      return { enableHighAccuracy: false, timeout: 15000, maximumAge: 8000 };
+    }
+    return { enableHighAccuracy: true, timeout: 10000, maximumAge: 3000 };
+  }
+
+  isTracking() {
+    return this.watchId !== null;
   }
 
   checkProtocol() {
@@ -55,11 +73,7 @@ class HotspotGeo {
       return;
     }
 
-    const options = {
-      enableHighAccuracy: true,
-      timeout: 10000,
-      maximumAge: 3000
-    };
+    const options = this.trackingOptions();
 
     // Explicitly call getCurrentPosition FIRST to force Android permission prompt & instant fix!
     try {
