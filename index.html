@@ -25,7 +25,7 @@
     object-src 'none';
     base-uri 'self';
     form-action 'none'">
-  <title>HOTSPOT — Extreme Yard Tag & Proximity Hunt v3.5.4</title>
+  <title>HOTSPOT — Extreme Yard Tag & Proximity Hunt v3.6.0</title>
 
   <!-- PWA Full-Screen Native App Meta Tags & Icons -->
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -37,7 +37,16 @@
   <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon-180.png">
   <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
-  <link rel="manifest" href="manifest.json">
+  <link rel="manifest" href="/manifest.json">
+  <script>
+    // Catch the install prompt as early as possible. Chrome fires it once;
+    // a listener attached only at the bottom of the page can miss it.
+    window.__hsInstallPrompt = null;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      window.__hsInstallPrompt = e;
+    });
+  </script>
 
   <!-- Type: Archivo for the big numbers and headings; Atkinson Hyperlegible,
        built to stay readable in poor light and at a glance, for everything
@@ -93,7 +102,7 @@
   </script>
 
   <!-- Custom Stylesheet -->
-  <link rel="stylesheet" href="style.css?v=3.5.4">
+  <link rel="stylesheet" href="style.css?v=3.6.0">
 
   <!-- Production Firebase Configuration -->
   <script>
@@ -192,7 +201,7 @@
       <div class="scope-head">
         <h1 class="brand-title">HOTSPOT</h1>
         <div class="scope-meta">
-          <span class="tele tele-tap" role="button" tabindex="0" onclick="window.hotspotApp.toggleDiagnostics()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" title="Tap for diagnostics">BUILD 3.5.4</span>
+          <span class="tele tele-tap" role="button" tabindex="0" onclick="window.hotspotApp.toggleDiagnostics()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}" title="Tap for diagnostics">BUILD 3.6.0</span>
         </div>
       </div>
 
@@ -215,6 +224,13 @@
         <button class="btn btn-solo" onclick="window.hotspotApp.startSoloDrill()">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg><span>Start practice</span>
         </button>
+        <label class="battery-row" for="battery-saver-toggle">
+          <span>
+            <b>Battery saver</b>
+            <small>Stops the moving background and eases GPS updates.</small>
+          </span>
+          <input type="checkbox" id="battery-saver-toggle" onchange="window.hotspotApp.setBatterySaver(this.checked)">
+        </label>
         <label class="input-label" for="voice-select">Announcer voice</label>
         <div id="voice-row" class="voice-row">
           <select id="voice-select" class="select-input">
@@ -344,6 +360,9 @@
         <button id="btn-switch-role" class="btn btn-secondary btn-outline" onclick="window.hotspotApp.toggleRole()">
           Become the Hider
         </button>
+        <button id="btn-ready" class="btn btn-secondary btn-outline" style="display: none;" onclick="window.hotspotApp.toggleReady()">
+          I'm ready
+        </button>
         <button id="btn-invite" class="btn btn-secondary btn-outline" onclick="window.hotspotApp.openInvite()" aria-label="Invite players with a QR code or link">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 14h3v3h-3zM20 14h1M14 20h2M20 18v3h-2"/></svg>
           Invite
@@ -373,6 +392,7 @@
 
         <!-- Spectators are in the room too; they were on nobody's list -->
         <div id="lobby-watchers" class="roster-note" style="display: none;"></div>
+        <div id="lobby-ready-status" class="roster-note" style="display: none;" aria-live="polite"></div>
       </div>
 
       <!-- Shown only where the browser cannot hold the screen awake for us -->
@@ -442,6 +462,14 @@
 
       <!-- Yard limit readout — seekers get the same boundary feedback as the hider -->
       <div id="seeker-boundary-alert" style="display: none;"></div>
+      <div id="seeker-yard-map" class="yard-map" hidden aria-hidden="true">
+        <svg viewBox="0 0 120 120" class="yard-map-svg">
+          <circle class="yard-ring" cx="60" cy="60" r="50"></circle>
+          <circle class="yard-edge" cx="60" cy="60" r="40"></circle>
+          <circle class="yard-you" cx="60" cy="60" r="5"></circle>
+        </svg>
+        <div class="yard-map-label">Yard</div>
+      </div>
 
       <!-- Radar (radar.js, three.js). You are the centre; the glowing ring is
            how far away the hider is — somewhere on that ring. A bearing ping
@@ -483,6 +511,10 @@
       </div>
 
       <!-- One action, in thumb reach -->
+      <button id="btn-manual-tag" class="btn btn-secondary" style="display: none; margin-bottom: 8px;" onclick="window.hotspotApp.requestManualTag()">
+        Ask hider to confirm tag
+      </button>
+
       <button id="btn-bearing-ping" class="btn btn-primary btn-ping" style="margin-bottom: 0;" data-label="Ping their direction" data-short="Ping" onclick="window.hotspotApp.usePowerup('bearing')">
         <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
         <span class="btn-text">Ping their direction</span>
@@ -502,6 +534,14 @@
 
       <!-- Yard Boundary Warning Banner -->
       <div id="hider-boundary-alert" style="display: none;"></div>
+      <div id="hider-yard-map" class="yard-map" hidden aria-hidden="true">
+        <svg viewBox="0 0 120 120" class="yard-map-svg">
+          <circle class="yard-ring" cx="60" cy="60" r="50"></circle>
+          <circle class="yard-edge" cx="60" cy="60" r="40"></circle>
+          <circle class="yard-you" cx="60" cy="60" r="5"></circle>
+        </svg>
+        <div class="yard-map-label">Yard</div>
+      </div>
 
       <!-- The one number the hider watches, filling the screen -->
       <div class="card hider-radar-box">
@@ -585,8 +625,11 @@
         <input type="range" id="replay-slider" min="0" max="100" value="0" aria-label="Replay position" oninput="window.hotspotReplay.stepReplay(this.value)">
         <!-- One button: Play while paused, Pause while playing. Rematch below
              is the only primary action on this screen. -->
-        <button id="btn-replay-toggle" class="btn btn-secondary" style="margin-bottom: 0;" onclick="window.hotspotReplay.toggleReplay((pct) => document.getElementById('replay-slider').value = pct)">
+        <button id="btn-replay-toggle" class="btn btn-secondary" style="margin-bottom: 8px;" onclick="window.hotspotReplay.toggleReplay((pct) => document.getElementById('replay-slider').value = pct)">
           Play replay
+        </button>
+        <button id="btn-replay-share" class="btn btn-secondary" style="margin-bottom: 0;" onclick="window.hotspotApp.shareReplayImage()">
+          Save or share image
         </button>
         <!-- Shown, with the slider and button switched off, when this phone has
              no recording of the round (it reloaded or joined late). -->
@@ -618,7 +661,7 @@
       // "Runner_482" on everyone's roster with no warning.
       if (name && name.trim()) window.hotspotApp.saveName(name);
       else if (!window.hotspotApp.loadSavedName()) { window.hotspotApp.fieldError('host-nickname', 'Type your name so the others know who you are'); return; }
-      window.hotspotApp.createRoom(hs, 'classic', b, md, tr);
+      window.hotspotApp.createRoom(hs, b, md, tr);
     };
 
     window.joinRoomAction = function() {
@@ -643,74 +686,102 @@
       window.hotspotApp.joinRoom(code, null, 'spectator');
     };
 
-    let deferredPrompt = null;
-    window.addEventListener('beforeinstallprompt', (e) => {
-      e.preventDefault();
-      deferredPrompt = e;
-    });
+    function isStandaloneApp() {
+      return window.matchMedia('(display-mode: standalone)').matches
+        || window.matchMedia('(display-mode: fullscreen)').matches
+        || window.navigator.standalone === true
+        || document.referrer.includes('android-app://');
+    }
+
+    function isIosDevice() {
+      return /iPad|iPhone|iPod/.test(navigator.userAgent)
+        || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    }
+
+    function isInAppBrowser() {
+      const ua = navigator.userAgent || '';
+      return /FBAN|FBAV|Instagram|Line\/|Twitter|WhatsApp|Snapchat|MicroMessenger|GSA\/|TikTok|BytedanceWebview/i.test(ua);
+    }
 
     window.showPwaInstallGuide = function() {
-      if (deferredPrompt) {
-        deferredPrompt.prompt();
-        deferredPrompt.userChoice.then((choiceResult) => {
-          if (choiceResult.outcome === 'accepted') {
+      if (isStandaloneApp()) {
+        window.hotspotApp.notify('HOTSPOT is already installed.\n\nOpen it from your home screen.');
+        return;
+      }
+      if (isInAppBrowser()) {
+        window.hotspotApp.notify(
+          'This in-app browser cannot install HOTSPOT.\n\n' +
+          'Open this page in Safari (iPhone) or Chrome (Android), then tap Install again.'
+        );
+        return;
+      }
+
+      const promptEvent = window.__hsInstallPrompt;
+      if (promptEvent && typeof promptEvent.prompt === 'function') {
+        promptEvent.prompt();
+        promptEvent.userChoice.then((choiceResult) => {
+          if (choiceResult && choiceResult.outcome === 'accepted') {
             const btn = document.getElementById('pwa-install-btn');
             if (btn) btn.style.display = 'none';
           }
-          deferredPrompt = null;
-        });
-      } else {
-        window.hotspotApp.notify(
-          "Install HOTSPOT on your home screen\n\n" +
-          "iPhone (Safari): tap the Share button at the bottom, then Add to Home Screen.\n\n" +
-          "Android (Chrome): tap the three dots at the top right, then Install app.\n\n" +
-          "It then opens full screen, without the browser bar."
-        );
+          window.__hsInstallPrompt = null;
+        }).catch(() => { window.__hsInstallPrompt = null; });
+        return;
       }
+
+      if (isIosDevice()) {
+        window.hotspotApp.notify(
+          'Install HOTSPOT on your home screen\n\n' +
+          'On iPhone or iPad, use Safari. Tap the Share button, then Add to Home Screen.\n\n' +
+          'It then opens full screen, without the browser bar.'
+        );
+        return;
+      }
+
+      window.hotspotApp.notify(
+        'Install HOTSPOT on your home screen\n\n' +
+        'Chrome or Edge: open the browser menu (three dots) and choose Install app or Install HOTSPOT.\n\n' +
+        'If that option is missing, reload this page in Chrome or Edge and try again. In-app browsers cannot install it.'
+      );
     };
 
     function checkPwaInstallState() {
-      const isStandalone = window.matchMedia('(display-mode: standalone)').matches || 
-                           window.navigator.standalone === true || 
-                           document.referrer.includes('android-app://');
-      
       const installBtn = document.getElementById('pwa-install-btn');
-      if (installBtn) {
-        if (isStandalone) {
-          installBtn.style.display = 'none';
-        }
-      }
+      if (installBtn && isStandaloneApp()) installBtn.style.display = 'none';
     }
 
     window.addEventListener('DOMContentLoaded', checkPwaInstallState);
     window.addEventListener('appinstalled', () => {
+      window.__hsInstallPrompt = null;
       const btn = document.getElementById('pwa-install-btn');
       if (btn) btn.style.display = 'none';
     });
   </script>
 
   <!-- Scripts -->
-  <script src="audio.js?v=3.5.4"></script>
-  <script src="geo.js?v=3.5.4"></script>
-  <script src="replay.js?v=3.5.4"></script>
-  <script src="app.js?v=3.5.4"></script>
+  <script src="audio.js?v=3.6.0"></script>
+  <script src="geo.js?v=3.6.0"></script>
+  <script src="replay.js?v=3.6.0"></script>
+  <script src="app.js?v=3.6.0"></script>
 
   <!-- Smooth scrolling (Lenis) for the three panels that scroll, and the
        living background (Three.js). Both are extras: if either fails to load
        the app runs exactly as before. -->
   <script src="https://cdn.jsdelivr.net/npm/lenis@1.3.26/dist/lenis.min.js" integrity="sha384-jqpi9VmOdhyLoLURgjCn7EpnG9BbnHW57ibIZoeaIU+erWDH3k8fQQg0xH2ySjnw" crossorigin="anonymous"></script>
-  <script src="scroll.js?v=3.5.4"></script>
+  <script src="scroll.js?v=3.6.0"></script>
   <!-- QR code for inviting players (drawn locally, nothing is sent anywhere) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js" integrity="sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k" crossorigin="anonymous"></script>
-  <script type="module" src="ambient.js?v=3.5.4"></script>
+  <script type="module" src="ambient.js?v=3.6.0"></script>
   <!-- If three.js never arrives (blocked or dead CDN) the radar module never
        runs, so it cannot show its own fallback. The tag's error event does. -->
-  <script type="module" src="radar.js?v=3.5.4" onerror="var w=document.getElementById('seeker-pulse-ring');if(w)w.classList.add('no-webgl');window.hotspotRadarError=window.hotspotRadarError||'radar.js did not load'"></script>
+  <script type="module" src="radar.js?v=3.6.0" onerror="var w=document.getElementById('seeker-pulse-ring');if(w)w.classList.add('no-webgl');window.hotspotRadarError=window.hotspotRadarError||'radar.js did not load'"></script>
 
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js?v=3.5.4').catch(() => {});
+        navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' })
+          .then((reg) => { try { reg.update(); } catch (e) {} })
+          .catch((err) => { window.hotspotSwError = (err && err.message) || String(err); });
       });
     }
 

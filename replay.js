@@ -192,14 +192,16 @@ class HotspotReplay {
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
       attribution: 'Imagery &copy; Esri, Maxar, Earthstar Geographics',
       maxZoom: 21,
-      maxNativeZoom: 19
+      maxNativeZoom: 19,
+      crossOrigin: true
     }).addTo(this.map);
 
     // Road and place-name overlay so streets stay readable on top of imagery.
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', {
       maxZoom: 21,
       maxNativeZoom: 19,
-      opacity: 0.85
+      opacity: 0.85,
+      crossOrigin: true
     }).addTo(this.map);
 
     setTimeout(() => {
@@ -516,6 +518,167 @@ class HotspotReplay {
     if (this.isPlaying) {
       this.pauseReplay();
       this.playReplay();
+    }
+  }
+
+  // Snapshot of the replay map for Save / Share. Tiles are requested with CORS
+  // so the canvas is not tainted; if a tile still refuses, the tracks and yard
+  // ring are drawn on a plain field instead of failing the export.
+  async exportReplayImage() {
+    const tracks = this.replayTracks || [];
+    const tag = this.tagEvent;
+    const canvas = document.createElement('canvas');
+    const w = 1080, h = 1350;
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    const headline = (document.getElementById('replay-headline') || {}).innerText || 'HUNT OVER';
+    const subhead = (document.getElementById('replay-subhead') || {}).innerText || 'Replay of the hunt';
+
+    ctx.fillStyle = '#0B1220';
+    ctx.fillRect(0, 0, w, h);
+
+    const mapBox = { x: 40, y: 160, w: w - 80, h: 980 };
+    let drewMap = false;
+    if (this.map && typeof this.map.getContainer === 'function') {
+      try {
+        drewMap = await this.paintMapOnto(ctx, mapBox);
+      } catch (e) { drewMap = false; }
+    }
+    if (!drewMap) this.paintTracksOnto(ctx, mapBox, tracks, tag);
+
+    ctx.fillStyle = '#F4F7FB';
+    ctx.font = '800 54px Archivo, sans-serif';
+    ctx.fillText('HOTSPOT', 40, 70);
+    ctx.font = '800 36px Archivo, sans-serif';
+    ctx.fillText(String(headline).slice(0, 28), 40, 118);
+    ctx.fillStyle = '#C5D0DC';
+    ctx.font = '700 24px Atkinson Hyperlegible, sans-serif';
+    ctx.fillText(String(subhead).slice(0, 52), 40, 148);
+
+    ctx.fillStyle = '#8A97A8';
+    ctx.font = '700 20px Atkinson Hyperlegible, sans-serif';
+    ctx.fillText('Yard-tag replay', 40, h - 40);
+
+    return await new Promise((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), 'image/png');
+    });
+  }
+
+  paintMapOnto(ctx, box) {
+    return new Promise((resolve) => {
+      const map = this.map;
+      if (!map) { resolve(false); return; }
+      const container = map.getContainer();
+      if (!container) { resolve(false); return; }
+
+      const tiles = [...container.querySelectorAll('img.leaflet-tile')];
+      const canvas = document.createElement('canvas');
+      const size = map.getSize();
+      canvas.width = Math.max(1, size.x);
+      canvas.height = Math.max(1, size.y);
+      const c = canvas.getContext('2d');
+      if (!c) { resolve(false); return; }
+      c.fillStyle = '#1B2838';
+      c.fillRect(0, 0, canvas.width, canvas.height);
+
+      let painted = 0;
+      tiles.forEach((img) => {
+        if (!img.complete || !img.naturalWidth) return;
+        try {
+          const rect = img.getBoundingClientRect();
+          const base = container.getBoundingClientRect();
+          c.drawImage(img, rect.left - base.left, rect.top - base.top, rect.width, rect.height);
+          painted += 1;
+        } catch (e) {}
+      });
+
+      // Overlay paths (tracks, yard circle) from the SVG pane when present.
+      try {
+        const svg = container.querySelector('.leaflet-overlay-pane svg');
+        if (svg) {
+          const xml = new XMLSerializer().serializeToString(svg);
+          const blob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const image = new Image();
+          image.onload = () => {
+            try { c.drawImage(image, 0, 0); } catch (e) {}
+            URL.revokeObjectURL(url);
+            ctx.drawImage(canvas, box.x, box.y, box.w, box.h);
+            resolve(painted > 0);
+          };
+          image.onerror = () => {
+            URL.revokeObjectURL(url);
+            ctx.drawImage(canvas, box.x, box.y, box.w, box.h);
+            resolve(painted > 0);
+          };
+          image.src = url;
+          return;
+        }
+      } catch (e) {}
+
+      ctx.drawImage(canvas, box.x, box.y, box.w, box.h);
+      resolve(painted > 0);
+    });
+  }
+
+  paintTracksOnto(ctx, box, tracks, tag) {
+    ctx.fillStyle = '#152033';
+    ctx.fillRect(box.x, box.y, box.w, box.h);
+
+    const pts = [];
+    (tracks || []).forEach((t) => (t.points || []).forEach((p) => pts.push(p)));
+    if (tag && tag.lat && tag.lng) pts.push(tag);
+    if (!pts.length) {
+      ctx.fillStyle = '#C5D0DC';
+      ctx.font = '700 28px Atkinson Hyperlegible, sans-serif';
+      ctx.fillText('No track recorded', box.x + 40, box.y + 80);
+      return;
+    }
+
+    let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+    pts.forEach((p) => {
+      minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
+      minLng = Math.min(minLng, p.lng); maxLng = Math.max(maxLng, p.lng);
+    });
+    const padLat = Math.max(0.00008, (maxLat - minLat) * 0.18);
+    const padLng = Math.max(0.00008, (maxLng - minLng) * 0.18);
+    minLat -= padLat; maxLat += padLat; minLng -= padLng; maxLng += padLng;
+
+    const project = (lat, lng) => ({
+      x: box.x + ((lng - minLng) / (maxLng - minLng || 1)) * box.w,
+      y: box.y + (1 - (lat - minLat) / (maxLat - minLat || 1)) * box.h
+    });
+
+    (tracks || []).forEach((t) => {
+      const path = t.points || [];
+      if (path.length < 1) return;
+      ctx.beginPath();
+      path.forEach((p, i) => {
+        const q = project(p.lat, p.lng);
+        if (i === 0) ctx.moveTo(q.x, q.y); else ctx.lineTo(q.x, q.y);
+      });
+      ctx.strokeStyle = t.role === 'hider' ? '#FF8A3D' : '#4C9BFF';
+      ctx.lineWidth = 5;
+      ctx.stroke();
+      const last = path[path.length - 1];
+      const q = project(last.lat, last.lng);
+      ctx.fillStyle = t.role === 'hider' ? '#FF8A3D' : '#4C9BFF';
+      ctx.beginPath();
+      ctx.arc(q.x, q.y, 10, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    if (tag && tag.lat && tag.lng) {
+      const q = project(tag.lat, tag.lng);
+      ctx.strokeStyle = '#FFE9A3';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(q.x - 12, q.y - 12); ctx.lineTo(q.x + 12, q.y + 12);
+      ctx.moveTo(q.x + 12, q.y - 12); ctx.lineTo(q.x - 12, q.y + 12);
+      ctx.stroke();
     }
   }
 }

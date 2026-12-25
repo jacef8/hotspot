@@ -54,7 +54,7 @@ class HotspotApp {
     // inputs for one value. Remember it so it is typed once, ever.
     this.playerName = this.loadSavedName() || ('Runner_' + Math.floor(Math.random() * 899 + 100));
     this.role = 'seeker'; // 'hider' | 'seeker' | 'spectator'
-    this.gameMode = 'classic'; // 'classic' | 'infection'
+    this.gameMode = 'classic';
     this.gameState = 'lobby'; // 'lobby' | 'headstart' | 'active' | 'gameover'
     this.headStartSeconds = 60;
     this.boundaryRadius = 250; // Feet
@@ -110,9 +110,20 @@ class HotspotApp {
     this.clearStaleCache();
     // Location is asked for on the first tap of Host, Join or Practice, not at
     // first paint: a new player who hits Block on an app they have not read yet
-    // is blocked for good. A phone that already allowed it starts at once.
+    // is blocked for good. GPS stays off on the home screen so a parked phone
+    // is not running high-accuracy tracking.
     this.gpsStarted = false;
-    this.startGpsIfAllowed();
+    this.batterySaver = this.loadBatterySaver();
+    this.lobbyReady = false;
+    this.roomCreatedAt = 0;
+    this.roomLastActiveAt = 0;
+    this.rtdbEventQueue = [];
+    this.manualTagFrom = null;
+    this.decoyTimer = null;
+    this.smokeOffTimer = null;
+    this.hostHandoffBusy = false;
+    this.ROOM_TTL_MS = 24 * 60 * 60 * 1000;
+    this.applyBatterySaver(this.batterySaver, true);
   }
 
   // Clear only this app's transient room state. The old version wiped ALL of
@@ -176,8 +187,7 @@ class HotspotApp {
           hs: this.headStartSeconds,
           boundary: this.boundaryRadius,
           md: this.matchDurationSeconds,
-          tag: this.tagRadiusFeet,
-          mode: this.gameMode
+          tag: this.tagRadiusFeet
         },
         // One-use power-ups already spent this round, so a reload cannot hand
         // them back.
@@ -202,7 +212,7 @@ class HotspotApp {
     const o = s.opts || {};
     this.resumePowerups = s.pu || null;
     if (s.host) {
-      this.createRoom(o.hs, o.mode, o.boundary, o.md, o.tag, s.room, s.role);
+      this.createRoom(o.hs, o.boundary, o.md, o.tag, s.room, s.role);
     } else {
       this.joinRoom(s.room, null, s.role || 'seeker', true);
     }
@@ -374,6 +384,7 @@ class HotspotApp {
 
     // 4. Keep dialling the host until the direct link is up, and republish our
     //    own state on a steady tick.
+    const tickMs = this.batterySaver ? 5000 : 3000;
     this.heartbeatInterval = setInterval(() => {
       if (!this.isRoomHost) this.ensureHostConnection();
       this.nudgePeerBroker();
@@ -382,10 +393,11 @@ class HotspotApp {
       this.refreshFixFreshness();
       this.saveSession();
       this.watchdog();
+      this.touchRoomMeta();
       // Keeps the lobby honest when nothing else is arriving: a host alone in
       // the room, or a player who has dropped off the roster.
       if (this.gameState === 'lobby') this.updateLobbyList();
-    }, 3000);
+    }, tickMs);
 
     this.sendHeartbeat();
   }
@@ -553,11 +565,9 @@ class HotspotApp {
       this.rtdbMyRef = this.rtdb.ref(`${base}/players/${this.playerId}`);
 
       // If the phone dies or loses signal, drop our roster entry automatically.
+      // The event log stays: a host reload used to fire onDisconnect and wipe
+      // undelivered tags, smoke and decoys mid-hunt.
       try { this.rtdbMyRef.onDisconnect().remove(); } catch (e) {}
-      // ...and if it is the host's phone, the event log goes too. Player entries
-      // clear themselves this way, but the log had no owner, so a room everyone
-      // simply closed the app on was left in the database for good.
-      if (this.isRoomHost) { try { this.rtdbEventsPushRef.onDisconnect().remove(); } catch (e) {} }
 
       const onPlayer = (snap) => {
         const p = snap.val();
@@ -591,19 +601,30 @@ class HotspotApp {
         this.updateLobbyList();
       });
 
-      // Ignore whatever events are already sitting in the room when we attach,
-      // so a leftover START_HEADSTART cannot yank a joining phone straight into
-      // a finished round. child_added fires for existing children before the
-      // first value event, so priming on that is reliable.
+      // child_added fires for existing children before the first value event.
+      // Queue those until primed, then replay only what a resume still needs:
+      // leftover START_HEADSTART must not yank a fresh joiner into a finished
+      // round, but a host reload mid-hunt must still see an undelivered tag,
+      // smoke or decoy.
       this.rtdbPrimed = false;
+      this.rtdbEventQueue = [];
       this.rtdbEventsRef.on('child_added', (snap) => {
-        if (!this.rtdbPrimed) return;
         const data = snap.val();
         if (!data || data.senderId === this.playerId) return;
+        if (!this.rtdbPrimed) {
+          this.rtdbEventQueue.push(data);
+          return;
+        }
         this.lastCloudMessageAt = Date.now();
         this.handleCloudMessage(data);
       });
-      this.rtdbEventsRef.once('value', () => { this.rtdbPrimed = true; });
+      this.rtdbEventsRef.once('value', () => {
+        this.rtdbPrimed = true;
+        // A resume may still be in the lobby until heartbeats catch the round
+        // up; hold queued hunt events until then so a tag is not dropped.
+        if (this.resumed && this.gameState === 'lobby') return;
+        this.flushQueuedEvents();
+      });
 
       this.rtdb.ref('.info/connected').on('value', (s) => {
         this.rtdbConnected = !!s.val();
@@ -612,7 +633,6 @@ class HotspotApp {
         // blip ever cleaned up after itself. Then reappear straight away.
         if (this.rtdbConnected && this.rtdbMyRef) {
           try { this.rtdbMyRef.onDisconnect().remove(); } catch (e) {}
-          if (this.isRoomHost && this.rtdbEventsPushRef) { try { this.rtdbEventsPushRef.onDisconnect().remove(); } catch (e) {} }
           this.sendHeartbeat();
         }
         this.refreshTransportStatus();
@@ -671,12 +691,14 @@ class HotspotApp {
       } catch (e) {}
     }
 
+    this.attachRoomMeta(base);
+
     if (this.isRoomHost) {
-      // Clear leftovers in the background instead. Never touch our own node and
-      // never remove a player who is currently alive — only genuinely stale
-      // entries from an earlier session that happened to reuse this code.
+      // Clear leftovers in the background instead. Never touch our own node,
+      // never wipe the event log (a reload mid-hunt still needs it), and never
+      // remove a player who is currently alive — only genuinely stale entries
+      // from an earlier session that happened to reuse this code.
       try {
-        this.rtdb.ref(`${base}/events`).remove().catch(() => {});
         this.rtdb.ref(`${base}/players`).once('value').then((snap) => {
           const cutoff = Date.now() - 60000;
           snap.forEach((child) => {
@@ -687,6 +709,78 @@ class HotspotApp {
         }).catch(() => {});
       } catch (e) {}
     }
+  }
+
+  attachRoomMeta(base) {
+    if (!this.rtdb || !this.roomCode) return;
+    const probedCode = this.roomCode;
+    try {
+      this.rtdb.ref(`${base}/meta`).once('value').then((snap) => {
+        if (this.roomCode !== probedCode) return;
+        const meta = snap.val() || {};
+        this.roomCreatedAt = Number(meta.createdAt) || 0;
+        this.roomLastActiveAt = Number(meta.lastActiveAt) || this.roomCreatedAt || 0;
+        if (this.roomIsExpired(meta)) {
+          this.abandonRoom('ROOM EXPIRED', 'That hunt is more than a day old.\n\nAsk the host to start a new room.');
+          try { this.rtdb.ref(`rooms/${probedCode}`).remove().catch(() => {}); } catch (e) {}
+          return;
+        }
+        if (this.isRoomHost && meta.hostId && meta.hostId !== this.playerId) {
+          // A reload after someone else was promoted: stay in the room as a player.
+          this.stepDownFromHost();
+        } else if (this.isRoomHost) {
+          this.writeRoomMeta(true);
+        }
+      }).catch(() => {
+        if (this.isRoomHost) this.writeRoomMeta(true);
+      });
+    } catch (e) {
+      if (this.isRoomHost) this.writeRoomMeta(true);
+    }
+  }
+
+  roomIsExpired(meta) {
+    const stamp = Number((meta && (meta.lastActiveAt || meta.createdAt)) || this.roomLastActiveAt || this.roomCreatedAt || 0);
+    if (!stamp) return false;
+    const now = this.serverOffsetKnown ? this.serverNow() : Date.now();
+    return now - stamp > this.ROOM_TTL_MS;
+  }
+
+  writeRoomMeta(creating) {
+    if (!this.rtdb || !this.roomCode || !this.isRoomHost) return;
+    const now = this.serverOffsetKnown ? this.serverNow() : Date.now();
+    const payload = {
+      hostId: this.playerId,
+      lastActiveAt: firebase.database.ServerValue.TIMESTAMP
+    };
+    if (creating && !this.roomCreatedAt) {
+      payload.createdAt = firebase.database.ServerValue.TIMESTAMP;
+      this.roomCreatedAt = now;
+    }
+    this.roomLastActiveAt = now;
+    try { this.rtdb.ref(`rooms/${this.roomCode}/meta`).update(payload).catch(() => {}); } catch (e) {}
+  }
+
+  touchRoomMeta() {
+    if (!this.isRoomHost || !this.roomCode) return;
+    const now = Date.now();
+    if (this.lastMetaTouch && now - this.lastMetaTouch < 15000) return;
+    this.lastMetaTouch = now;
+    this.writeRoomMeta(false);
+  }
+
+  flushQueuedEvents() {
+    const queued = this.rtdbEventQueue || [];
+    this.rtdbEventQueue = [];
+    queued.forEach((data) => {
+      if (!data) return;
+      // A fresh join still ignores leftover start/rematch events; catch-up from
+      // heartbeats is what puts a late phone into a live round. Resume keeps
+      // tag / smoke / decoy so a reload does not lose them.
+      if (!this.resumed && (data.type === 'START_HEADSTART' || data.type === 'REMATCH' || data.type === 'HIDER_READY_EARLY')) return;
+      this.lastCloudMessageAt = Date.now();
+      this.handleCloudMessage(data);
+    });
   }
 
   rtdbPublishSelf(player, round) {
@@ -701,6 +795,7 @@ class HotspotApp {
         lat: player.lat,
         lng: player.lng,
         accuracy: player.accuracy,
+        ready: !!this.lobbyReady,
         peerId: this.myPeerId || null,
         headStartSeconds: this.headStartSeconds,
         boundaryRadius: this.boundaryRadius,
@@ -930,6 +1025,7 @@ class HotspotApp {
         lat: isSpectator ? null : (pos ? pos.lat : null),
         lng: isSpectator ? null : (pos ? pos.lng : null),
         accuracy: isSpectator ? null : (pos ? (pos.accuracy || 25) : null),
+        ready: !!this.lobbyReady,
         // How old this phone's fix is, so the others can tell a frozen GPS
         // from a live one. Relative, so clock differences do not matter.
         fixAgeMs: isSpectator ? null : fixAgeMs
@@ -1009,6 +1105,7 @@ class HotspotApp {
       this.enterRoundScreen();
       this.handleGameStateChange('active', info);
     }
+    this.flushQueuedEvents();
   }
 
   // Everyone in a round is looking at the screen for their role.
@@ -1072,6 +1169,11 @@ class HotspotApp {
     const now = Date.now();
     const inRoomFor = now - this.joinTime;
 
+    if (this.roomIsExpired()) {
+      this.abandonRoom('ROOM EXPIRED', 'That hunt is more than a day old.\n\nAsk the host to start a new room.');
+      return;
+    }
+
     if (this.gameState === 'lobby') {
       // A session restored at launch. If the room turns out to be empty, the
       // player closed the app and came back later: go home quietly rather than
@@ -1079,7 +1181,7 @@ class HotspotApp {
       // never typed.
       if (this.resumed && inRoomFor > 8000) {
         const others = Object.keys(this.players).filter(id => id !== this.playerId).length;
-        const dead = this.isRoomHost ? others === 0 : !this.hostSeenAt;
+        const dead = this.isRoomHost ? others === 0 : !this.hostSeenAt && others === 0;
         if (dead) {
           this.showScreen('home-screen');
           try { this.leaveRoom(); } catch (e) {}
@@ -1087,7 +1189,10 @@ class HotspotApp {
           return;
         }
         this.resumed = false;
+        this.flushQueuedEvents();
       }
+
+      this.maybeHandoffHost();
 
       if (this.isRoomHost) return;
 
@@ -1098,17 +1203,18 @@ class HotspotApp {
         // people off to re-check a code that was fine.
         const offline = ((typeof navigator.onLine === 'boolean') && !navigator.onLine) || (!this.rtdbConnected && this.peerCount() === 0);
         if (offline && !probedEmpty) this.abandonRoom('NO CONNECTION', "Could not reach the room.\n\nCheck this phone's internet connection, then try the code again.");
-        else this.abandonRoom('NO HOST FOUND', 'Nobody is hosting that code.\n\nCheck the code with the host, or ask them to start a new hunt.');
-      } else if (this.hostSeenAt && now - this.hostSeenAt > 45000) {
-        this.abandonRoom('HOST LEFT', 'The host is no longer in this room.\n\nAsk them to start a new hunt and share the new code.');
+        else if (!this.hostSeenAt) this.abandonRoom('NO HOST FOUND', 'Nobody is hosting that code.\n\nCheck the code with the host, or ask them to start a new hunt.');
       }
       return;
     }
 
     if (this.gameState !== 'headstart' && this.gameState !== 'active') {
       this.hiderSilentMs = 0;
+      this.maybeHandoffHost();
       return;
     }
+
+    this.maybeHandoffHost();
 
     // The hider's side of the same check. With the only seeker gone the hider
     // used to stay hidden for the rest of the clock with nobody looking.
@@ -1179,7 +1285,7 @@ class HotspotApp {
     this.tagEvent = null;
     this.taggedHiderIds = {};
     this.appliedTagByRound = {};
-    this.decoyPos = null;
+    this.clearPowerupEffects();
     this.outOfBoundsSpoken = false;
     this.hiderLastSeenAt = Date.now();
     this.seekerLastSeenAt = Date.now();
@@ -1254,6 +1360,8 @@ class HotspotApp {
         }
 
         this.maybeCatchUp(data);
+        this.reconcileHiderRole();
+        this.reconcileHostRole(p);
         this.updateLobbyList();
       }
       return;
@@ -1267,11 +1375,17 @@ class HotspotApp {
       if (keys.length > 300) keys.slice(0, 100).forEach((k) => { delete this.seenEventIds[k]; });
     }
 
+    if (data.type === 'HOST_HANDOFF') {
+      if (!this.roomCode || this.isSoloDrill) return;
+      if (data.hostId && data.hostId !== this.playerId && this.isRoomHost) this.stepDownFromHost();
+      if (data.hostId === this.playerId && !this.isRoomHost) this.becomeHost(true);
+      this.hostSeenAt = Date.now();
+      return;
+    }
+
     if (data.type === 'ROOM_CLOSED') {
-      // The host leaving closes the room for everyone, whatever stage it is at.
-      // It used to be announced only in the lobby, so a host who left from the
-      // result screen let the others "rematch" into a room that threw them out
-      // 40 seconds later.
+      // Intentional host leave still closes the room. A silent timeout is
+      // handled by host handoff instead, so a dropped phone does not end the hunt.
       if (!this.roomCode || this.isRoomHost || this.isSoloDrill) return;
       const who = data.name || 'The host';
 
@@ -1369,6 +1483,19 @@ class HotspotApp {
       return;
     }
 
+    if (data.type === 'TAG_REQUEST') {
+      this.handleTagRequest(data);
+      return;
+    }
+
+    if (data.type === 'TAG_DECLINE') {
+      if (data.roundId && this.currentRoundId && data.roundId !== this.currentRoundId) return;
+      if (data.seekerId && data.seekerId !== this.playerId) return;
+      this.toast(`${data.hiderName || 'The hider'} declined the tag.`, 3500);
+      window.hotspotAudio.speak('The hider declined the tag.');
+      return;
+    }
+
     if (data.type === 'REMATCH') {
       // Tied to the round it concludes. A second copy landing after the next
       // round had begun used to drag that phone back to the lobby mid-hunt.
@@ -1380,6 +1507,8 @@ class HotspotApp {
 
     if (data.type === 'DECOY') {
       if (this.role !== 'seeker') return;
+      if (this.gameState !== 'active') return;
+      if (data.roundId && this.currentRoundId && data.roundId !== this.currentRoundId) return;
       if (typeof data.lat !== 'number' || typeof data.lng !== 'number') return;
       this.decoyPos = { lat: data.lat, lng: data.lng };
       // Said on screen as well as aloud (see the readout's warn line): a seeker
@@ -1388,17 +1517,21 @@ class HotspotApp {
       window.hotspotAudio.speak('Careful. That reading may be a decoy.');
       if ('vibrate' in navigator) { try { navigator.vibrate([120, 80, 120]); } catch (e) {} }
       const seq = (this.decoySeq = (this.decoySeq || 0) + 1);
-      setTimeout(() => { if (seq === this.decoySeq) this.decoyPos = null; }, data.durationMs || 30000);
+      if (this.decoyTimer) clearTimeout(this.decoyTimer);
+      this.decoyTimer = setTimeout(() => { if (seq === this.decoySeq) this.decoyPos = null; }, data.durationMs || 30000);
       return;
     }
 
     if (data.type === 'SMOKE') {
       if (this.role !== 'seeker') return;
+      if (this.gameState !== 'active') return;
+      if (data.roundId && this.currentRoundId && data.roundId !== this.currentRoundId) return;
       const ms = data.durationMs || 15000;
       // Said aloud as the decoy is, so a seeker not looking still knows.
       window.hotspotAudio.speak(`Smoke! Your radar is blind for ${Math.round(ms / 1000)} seconds.`);
       this.triggerSmokeVisual(true, ms);
-      setTimeout(() => this.triggerSmokeVisual(false), ms);
+      if (this.smokeOffTimer) clearTimeout(this.smokeOffTimer);
+      this.smokeOffTimer = setTimeout(() => this.triggerSmokeVisual(false), ms);
       return;
     }
   }
@@ -1619,6 +1752,7 @@ class HotspotApp {
     if (screenId !== 'home-screen') this.armBackButton();
     // The player taps Host, Join or Practice before the phone asks for location.
     if (screenId === 'host-setup-screen' || screenId === 'join-screen') this.ensureGps();
+    if (screenId === 'home-screen' && !this.roomCode && !this.isSoloDrill) this.stopGpsTracking();
   }
 
   // Installed on a phone there is no browser bar, so the back gesture is the
@@ -1722,7 +1856,7 @@ class HotspotApp {
   }
 
   // --- MULTIPLAYER ROOM SETUP ---
-  createRoom(headStartSec = 60, mode = 'classic', boundaryFeet = 250, matchDurationSec = 300, tagRadiusFeet = 20, resumeCode = null, resumeRole = null) {
+  createRoom(headStartSec = 60, boundaryFeet = 250, matchDurationSec = 300, tagRadiusFeet = 20, resumeCode = null, resumeRole = null) {
     // Fully leave whatever room we were in. Without this the previous room's
     // roster, database listeners and player node all survived into the new one,
     // which is why players from the last game kept showing up under a new code.
@@ -1735,7 +1869,6 @@ class HotspotApp {
     this.isSoloDrill = false;
     this.headStartSeconds = whole(headStartSec, 60) || 60;
     this.boundaryRadius = whole(boundaryFeet, 250);          // 0 = no boundary
-    this.gameMode = 'classic';
     this.matchDurationSeconds = whole(matchDurationSec, 300); // 0 = no time limit
     this.tagRadiusFeet = whole(tagRadiusFeet, 20) || 20;
     // resumeCode: a host whose page reloaded takes its own room back rather than
@@ -1754,6 +1887,9 @@ class HotspotApp {
     this.hiderId = this.role === 'hider' ? this.playerId : null;
     this.gameState = 'lobby';
     this.resumed = false;
+    this.lobbyReady = false;
+    this.roomCreatedAt = 0;
+    this.roomLastActiveAt = 0;
     // A reload or a deep link lands here without passing the home screen.
     if (this.role !== 'spectator') this.ensureGps();
 
@@ -1893,6 +2029,10 @@ class HotspotApp {
     this.matchTrackHistory = [];
     this.tagEvent = null;
     this.powerups = this.freshPowerups();
+    this.lobbyReady = false;
+    this.manualTagFrom = null;
+    this.clearPowerupEffects();
+    this.stopGpsTracking();
 
     const banner = document.getElementById('sync-warning-banner');
     if (banner) banner.style.display = 'none';
@@ -1907,8 +2047,9 @@ class HotspotApp {
     if (readyBtn) readyBtn.style.display = '';
 
     this.ambientMode('idle');
-    this.triggerSmokeVisual(false);
     this.blankSeekerRadar();
+    this.hideYardMaps();
+    this.hideManualTagButton();
     if (window.hotspotGeo.clearLagBuffers) window.hotspotGeo.clearLagBuffers();
   }
 
@@ -1924,10 +2065,14 @@ class HotspotApp {
       this.notify('Only the next Hider, a watcher or the host can start the rematch.');
       return;
     }
-    // A host whose phone died never got to close the room. Don't rematch into it.
+    // A silent host is handed off rather than ending the room, so a rematch
+    // can still start once another phone takes over.
     if (!this.isRoomHost && this.hostSeenAt && Date.now() - this.hostSeenAt > 20000) {
-      this.abandonRoom('HOST LEFT', 'The host is no longer in this room, so there is nobody to rematch with.\n\nStart a new hunt and share the new code.');
-      return;
+      this.maybeHandoffHost();
+      if (!this.isRoomHost && this.hostSeenAt && Date.now() - this.hostSeenAt > 20000) {
+        this.notify('Waiting for a new host.\n\nThe last host went quiet, so another phone is taking over the room.');
+        return;
+      }
     }
     this.broadcastCloud({ type: 'REMATCH', roundId: this.currentRoundId });
     this.applyRematch();
@@ -1946,9 +2091,11 @@ class HotspotApp {
     this.appliedTagByRound = {};
     this.tagEvent = null;
     this.matchTrackHistory = [];
-    this.decoyPos = null;
     this.outOfBoundsSpoken = false;
     this.yardCenterPos = null;
+    this.lobbyReady = false;
+    this.manualTagFrom = null;
+    this.clearPowerupEffects();
 
     this.powerups = this.freshPowerups();
     this.setPowerupButtons(false);
@@ -1956,8 +2103,9 @@ class HotspotApp {
     const readyBtn = document.getElementById('btn-hider-ready');
     if (readyBtn) readyBtn.style.display = '';
     this.ambientMode('idle');
-    this.triggerSmokeVisual(false);
     this.blankSeekerRadar();
+    this.hideYardMaps();
+    this.hideManualTagButton();
     if (window.hotspotGeo.clearLagBuffers) window.hotspotGeo.clearLagBuffers();
 
     // Roles were already rotated locally when the tag landed; publish the new
@@ -2147,6 +2295,9 @@ class HotspotApp {
     this.role = role;
     this.gameState = 'lobby';
     this.resumed = false;
+    this.lobbyReady = false;
+    this.roomCreatedAt = 0;
+    this.roomLastActiveAt = 0;
     // A scanned link or a reload lands here without passing the home screen.
     if (role !== 'spectator') this.ensureGps();
 
@@ -2209,6 +2360,31 @@ class HotspotApp {
     this.saveSession();
     this.updateLobbyList();
     window.hotspotAudio.speak(`You are now the ${this.role.toUpperCase()}`);
+    // Two taps in the same few seconds can both pass the check above. The
+    // next heartbeat from the other phone reconciles; also settle locally
+    // against whoever is already on the roster.
+    this.reconcileHiderRole();
+  }
+
+  // If two phones both claimed Hider, every device keeps the lowest player id
+  // and the other phone steps back to Seeker so the hunt has one target.
+  reconcileHiderRole() {
+    if (this.gameState !== 'lobby' || this.role === 'spectator') return;
+    const hiders = Object.values(this.players).filter(p => p && p.role === 'hider');
+    if (this.role === 'hider' && !hiders.some(p => p.id === this.playerId)) {
+      hiders.push({ id: this.playerId, name: this.playerName, role: 'hider' });
+    }
+    if (hiders.length < 2) return;
+    const winner = hiders.sort((a, b) => String(a.id).localeCompare(String(b.id)))[0];
+    this.hiderId = winner.id;
+    if (this.role === 'hider' && winner.id !== this.playerId) {
+      this.role = 'seeker';
+      if (this.players[this.playerId]) this.players[this.playerId].role = 'seeker';
+      this.sendHeartbeat();
+      this.saveSession();
+      this.toast(`${winner.name || 'The other player'} is the Hider.`, 3500);
+      window.hotspotAudio.speak('Someone else is the hider. You are a seeker.');
+    }
   }
 
   // Exactly one hider, chosen the same way on every device. Object key order is
@@ -2383,7 +2559,7 @@ class HotspotApp {
        </div>`;
 
     el.innerHTML =
-      row('app version', 'v3.5.4') +
+      row('app version', 'v3.6.0') +
       (() => {
         // Straight from the stylesheet. If this disagrees with the app version
         // above, the phone is running cached CSS - provable, not a guess.
@@ -2392,7 +2568,7 @@ class HotspotApp {
           css = (getComputedStyle(document.documentElement)
             .getPropertyValue('--css-version') || '').replace(/["']/g, '').trim() || 'missing';
         } catch (e) {}
-        return row('stylesheet', css, css !== '3.5.4');
+        return row('stylesheet', css, css !== '3.6.0');
       })() +
       row('room', this.roomCode || '(none)', !this.roomCode) +
       row('am I host', this.isRoomHost ? 'yes' : 'no') +
@@ -2473,7 +2649,7 @@ class HotspotApp {
     const badge = (p, kind, label) => `
         <div class="player-badge ${kind}">
           <span class="badge-name">${window.hsEscape(p.name)}${p.id === this.playerId ? '<span class="badge-you">you</span>' : ''}</span>
-          <span class="badge-role">${noGps(p) ? '<span class="badge-nogps">No GPS</span>' : ''}${label}</span>
+          <span class="badge-role">${noGps(p) ? '<span class="badge-nogps">No GPS</span>' : ''}${this.readyBadge(p)}${label}</span>
         </div>
       `;
 
@@ -2539,12 +2715,50 @@ class HotspotApp {
       else waitMsg.innerText = `Waiting for ${hider.name || 'the Hider'} to start the hunt`;
     }
 
+    this.syncReadyUi(activePlayers);
     this.syncLobbyName();
     this.refreshRosterMore();
   }
 
+  readyBadge(p) {
+    if (!p || p.role === 'spectator') return '';
+    const ready = p.id === this.playerId ? this.lobbyReady : !!p.ready;
+    return ready ? '<span class="badge-ready">Ready · </span>' : '<span class="badge-wait">Not ready · </span>';
+  }
+
+  syncReadyUi(activePlayers) {
+    const btn = document.getElementById('btn-ready');
+    const status = document.getElementById('lobby-ready-status');
+    const field = (activePlayers || []).filter(p => p && p.role !== 'spectator');
+    const show = this.gameState === 'lobby' && this.role !== 'spectator' && field.length >= 1;
+    if (btn) {
+      btn.style.display = show ? '' : 'none';
+      btn.innerText = this.lobbyReady ? 'Ready — tap to undo' : "I'm ready";
+    }
+    if (status) {
+      if (!show || field.length < 2) {
+        status.style.display = 'none';
+      } else {
+        const readyCount = field.filter(p => (p.id === this.playerId ? this.lobbyReady : !!p.ready)).length;
+        status.style.display = 'block';
+        status.innerText = readyCount === field.length
+          ? 'Everyone is ready'
+          : `${readyCount} of ${field.length} ready`;
+      }
+    }
+  }
+
+  toggleReady() {
+    if (this.gameState !== 'lobby' || this.role === 'spectator') return;
+    this.lobbyReady = !this.lobbyReady;
+    if (this.players[this.playerId]) this.players[this.playerId].ready = this.lobbyReady;
+    this.sendHeartbeat();
+    this.updateLobbyList();
+    this.toast(this.lobbyReady ? 'You are ready' : 'Ready cancelled');
+  }
+
   // --- GAME START & HEADSTART TIMING ENGINE ---
-  startHeadstart() {
+  startHeadstart(skipReadyCheck = false) {
     // A round can only begin from the lobby. This had no such check, and the
     // spectator map carried a Start button that stayed live during a hunt:
     // tapping it put that one phone into a private round of its own, where it
@@ -2571,6 +2785,17 @@ class HotspotApp {
     const seekers = Object.values(this.players).filter(p => p && p.role === 'seeker');
     if (seekers.length === 0) {
       this.notify('No seekers have joined yet.\n\nShare the room code and wait for someone to appear under Seekers.');
+      return;
+    }
+
+    const field = Object.values(this.players).filter(p => p && (p.role === 'hider' || p.role === 'seeker'));
+    const notReady = field.filter(p => !(p.id === this.playerId ? this.lobbyReady : !!p.ready));
+    if (!skipReadyCheck && field.length >= 2 && notReady.length) {
+      this.ask(
+        `Not everyone is ready yet.\n\n${notReady.map(p => p.name || 'A player').join(', ')} ${notReady.length === 1 ? 'has' : 'have'} not tapped Ready. Start anyway?`,
+        'Start anyway',
+        'Wait'
+      ).then((ok) => { if (ok) this.startHeadstart(true); });
       return;
     }
 
@@ -2812,6 +3037,9 @@ class HotspotApp {
     } else if (newState === 'gameover') {
       this.stopPulseLoop();
       this.ambientMode('idle');
+      this.clearPowerupEffects();
+      this.hideYardMaps();
+      this.hideManualTagButton();
       if (this.headStartTimer) clearInterval(this.headStartTimer);
       if (this.matchTimer) clearInterval(this.matchTimer);
 
@@ -3090,6 +3318,11 @@ class HotspotApp {
     } catch (e) {}
   }
 
+  stopGpsTracking() {
+    this.gpsStarted = false;
+    try { window.hotspotGeo.stopTracking(); } catch (e) {}
+  }
+
   // Only ever called with a real fix from the phone.
   onGpsUpdate(pos) {
     const firstFix = !this.hasGpsFix;
@@ -3157,7 +3390,7 @@ class HotspotApp {
     // instead of leaving the other phone on 3s-old data.
     if (this.roomCode && (this.gameState === 'headstart' || this.gameState === 'active')) {
       const now = Date.now();
-      const cloudDue = this.peerCount() === 0 && now - this.lastCloudPosPush >= 1000;
+      const cloudDue = this.peerCount() === 0 && now - this.lastCloudPosPush >= (this.batterySaver ? 3000 : 1000);
       if (cloudDue) this.lastCloudPosPush = now;
       this.sendHeartbeat(cloudDue);
     }
@@ -3353,7 +3586,7 @@ class HotspotApp {
       if (this.gameState !== 'active' && !watching) return;
       if (!this.isSoloDrill) this.prunePlayers();
       this.updateProximityEngine();
-    }, 250);
+    }, this.batterySaver ? 500 : 250);
   }
 
   // Radar with nothing to show, and the reason why.
@@ -3364,6 +3597,7 @@ class HotspotApp {
     }
     this.setGauge(null);
     this.ambientHeat(null);
+    this.hideManualTagButton();
   }
 
   stopPulseLoop() {
@@ -3492,6 +3726,8 @@ class HotspotApp {
             : (bandInfo.capped ? 'Weak GPS fix' : '')
         });
       }
+
+      this.syncManualTagButton(distFeet, bandInfo);
 
       this.setGauge(distFeet);
       if (this.powerups.smokeActive) {
@@ -3634,6 +3870,7 @@ class HotspotApp {
     const noLimit = !this.yardCenterPos || !this.boundaryRadius || this.boundaryRadius <= 0 || !this.myPosition;
     if (noLimit || this.role === 'spectator') {
       banners.forEach(b => { b.style.display = 'none'; });
+      this.hideYardMaps();
       return;
     }
 
@@ -3683,6 +3920,7 @@ class HotspotApp {
       b.dataset.bound = state;
       b.innerText = text;
     });
+    this.updateYardMaps(distFromCenter, state, roomLeft);
   }
 
   usePowerup(type) {
@@ -3702,12 +3940,13 @@ class HotspotApp {
       // The decoy has to reach the SEEKERS. Setting it locally on the hider's
       // own device did nothing, because the hider never runs seeker logic.
       const bearing = Math.floor(Math.random() * 360);
-      const fake = window.hotspotGeo.offsetPosition(
+      const fake = this.clampDecoyToYard(window.hotspotGeo.offsetPosition(
         this.myPosition.lat, this.myPosition.lng, 250, bearing
-      );
+      ));
 
       this.broadcastCloud({
         type: 'DECOY',
+        roundId: this.currentRoundId,
         lat: fake.lat,
         lng: fake.lng,
         durationMs: 30000
@@ -3719,7 +3958,7 @@ class HotspotApp {
       this.setHiderNote('Smoke thrown. Seekers are blind for 15 seconds.', 15000);
 
       // Blur the SEEKERS' radar, not the hider's own screen.
-      this.broadcastCloud({ type: 'SMOKE', durationMs: 15000 });
+      this.broadcastCloud({ type: 'SMOKE', roundId: this.currentRoundId, durationMs: 15000 });
 
     } else if (type === 'bearing') {
       this.powerups.bearingActive = true;
@@ -3962,6 +4201,213 @@ class HotspotApp {
     } catch (e) {}
   }
 
+  loadBatterySaver() {
+    try { return localStorage.getItem('hotspot_battery') === '1'; } catch (e) { return false; }
+  }
+
+  setBatterySaver(on) {
+    this.batterySaver = !!on;
+    try { localStorage.setItem('hotspot_battery', this.batterySaver ? '1' : '0'); } catch (e) {}
+    this.applyBatterySaver(this.batterySaver);
+    if (this.heartbeatInterval && this.roomCode) this.initCloudSync();
+    if (this.pulseInterval) this.startPulseLoop();
+    this.toast(this.batterySaver ? 'Battery saver on' : 'Battery saver off');
+  }
+
+  applyBatterySaver(on, silent) {
+    const box = document.getElementById('battery-saver-toggle');
+    if (box) box.checked = !!on;
+    try { window.hotspotGeo.setBatterySaver(!!on); } catch (e) {}
+    const ambient = window.hotspotAmbient;
+    if (ambient && typeof ambient.setEnabled === 'function') ambient.setEnabled(!on);
+    document.documentElement.classList.toggle('battery-saver', !!on);
+    if (!silent && this.gpsStarted) this.startGpsTracking();
+  }
+
+  clearPowerupEffects() {
+    this.decoySeq = (this.decoySeq || 0) + 1;
+    this.decoyPos = null;
+    if (this.decoyTimer) { clearTimeout(this.decoyTimer); this.decoyTimer = null; }
+    if (this.smokeOffTimer) { clearTimeout(this.smokeOffTimer); this.smokeOffTimer = null; }
+    this.triggerSmokeVisual(false);
+  }
+
+  hideYardMaps() {
+    ['seeker-yard-map', 'hider-yard-map'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.hidden = true;
+    });
+  }
+
+  updateYardMaps(distFromCenter, state, roomLeft) {
+    const id = this.role === 'hider' ? 'hider-yard-map' : (this.role === 'seeker' ? 'seeker-yard-map' : null);
+    this.hideYardMaps();
+    const el = id ? document.getElementById(id) : null;
+    if (!el || !this.yardCenterPos || !this.myPosition || !this.boundaryRadius) return;
+
+    const geo = window.hotspotGeo;
+    const bearing = geo.calculateBearing(
+      this.yardCenterPos.lat, this.yardCenterPos.lng,
+      this.myPosition.lat, this.myPosition.lng
+    );
+    const radius = Math.max(1, this.boundaryRadius);
+    const scale = Math.min(1.15, distFromCenter / radius);
+    const rad = (bearing * Math.PI) / 180;
+    const x = 60 + Math.sin(rad) * scale * 50;
+    const y = 60 - Math.cos(rad) * scale * 50;
+    const you = el.querySelector('.yard-you');
+    if (you) { you.setAttribute('cx', x.toFixed(1)); you.setAttribute('cy', y.toFixed(1)); }
+    el.hidden = false;
+    el.dataset.bound = state;
+    const label = el.querySelector('.yard-map-label');
+    if (label) {
+      label.innerText = state === 'out'
+        ? `Outside the ${radius} ft yard`
+        : `${roomLeft} ft to the yard edge`;
+    }
+  }
+
+  hideManualTagButton() {
+    const btn = document.getElementById('btn-manual-tag');
+    if (btn) btn.style.display = 'none';
+  }
+
+  syncManualTagButton(distFeet, bandInfo) {
+    const btn = document.getElementById('btn-manual-tag');
+    if (!btn) return;
+    const closeEnough = typeof distFeet === 'number' && distFeet <= Math.max(this.tagRadiusFeet * 2.5, 50);
+    const show = this.role === 'seeker' && !this.isSoloDrill && this.gameState === 'active'
+      && !this.decoyPos && bandInfo && bandInfo.tagBlocked && closeEnough;
+    btn.style.display = show ? 'block' : 'none';
+  }
+
+  requestManualTag() {
+    if (this.gameState !== 'active' || this.role !== 'seeker' || this.isSoloDrill) return;
+    const hider = this.getActiveHider();
+    if (!hider) { this.notify('No hider to tag right now.'); return; }
+    this.broadcastCloud({
+      type: 'TAG_REQUEST',
+      roundId: this.currentRoundId,
+      seekerId: this.playerId,
+      seekerName: this.playerName,
+      hiderId: hider.id
+    });
+    this.toast('Asked the hider to confirm the tag');
+    window.hotspotAudio.speak('Waiting for the hider to confirm the tag.');
+  }
+
+  handleTagRequest(data) {
+    if (!data || this.role !== 'hider' || this.gameState !== 'active') return;
+    if (data.roundId && this.currentRoundId && data.roundId !== this.currentRoundId) return;
+    if (data.hiderId && data.hiderId !== this.playerId) return;
+    if (this.manualTagFrom === data.seekerId) return;
+    this.manualTagFrom = data.seekerId;
+    const name = data.seekerName || 'A seeker';
+    this.ask(`${name} says they tagged you.\n\nGPS is too loose to confirm it automatically. Did they catch you?`, 'Confirm tag', 'Not yet')
+      .then((ok) => {
+        this.manualTagFrom = null;
+        if (this.gameState !== 'active') return;
+        if (ok) this.triggerTag(data.seekerId, name, this.playerId);
+        else this.broadcastCloud({ type: 'TAG_DECLINE', roundId: this.currentRoundId, seekerId: data.seekerId, hiderName: this.playerName });
+      });
+  }
+
+  clampDecoyToYard(fake) {
+    if (!fake || !this.yardCenterPos || !this.boundaryRadius || this.boundaryRadius <= 0) return fake;
+    const geo = window.hotspotGeo;
+    const dist = geo.calculateDistance(this.yardCenterPos.lat, this.yardCenterPos.lng, fake.lat, fake.lng);
+    const maxR = Math.max(20, this.boundaryRadius - 15);
+    if (dist <= maxR) return fake;
+    const bearing = geo.calculateBearing(this.yardCenterPos.lat, this.yardCenterPos.lng, fake.lat, fake.lng);
+    return geo.offsetPosition(this.yardCenterPos.lat, this.yardCenterPos.lng, maxR, bearing);
+  }
+
+  electHostId() {
+    const now = Date.now();
+    const ids = [this.playerId];
+    Object.values(this.players).forEach((p) => {
+      if (!p || !p.id || p.id === this.playerId || p.id === 'solo_hider') return;
+      if (p.lastSeen && now - p.lastSeen > 15000) return;
+      ids.push(p.id);
+    });
+    ids.sort((a, b) => String(a).localeCompare(String(b)));
+    return ids[0] || this.playerId;
+  }
+
+  maybeHandoffHost() {
+    if (!this.roomCode || this.isSoloDrill || this.isRoomHost || this.hostHandoffBusy) return;
+    if (Date.now() - (this.joinTime || 0) < 8000) return;
+    const others = Object.keys(this.players).filter((id) => id !== this.playerId);
+    // A mistyped code with nobody else in the room is not a handoff: that
+    // phone should still hear that nobody is hosting.
+    if (!this.hostSeenAt && others.length === 0) return;
+    const hostSilent = !this.hostSeenAt || (Date.now() - this.hostSeenAt > 20000);
+    if (!hostSilent) return;
+    if (this.electHostId() === this.playerId) this.becomeHost(false);
+  }
+
+  becomeHost(fromMessage) {
+    if (!this.roomCode || this.isSoloDrill) return;
+    this.hostHandoffBusy = true;
+    this.isRoomHost = true;
+    this.hostSeenAt = Date.now();
+    this.writeRoomMeta(false);
+    try { this.destroyPeer(); } catch (e) {}
+    try { this.initPeerSync(); } catch (e) {}
+    this.sendHeartbeat();
+    if (!fromMessage) {
+      this.broadcastCloud({ type: 'HOST_HANDOFF', hostId: this.playerId, name: this.playerName });
+      this.toast('You are now the host');
+      try { window.hotspotAudio.speak('You are now the host.'); } catch (e) {}
+    }
+    this.hostHandoffBusy = false;
+    this.updateLobbyList();
+  }
+
+  stepDownFromHost() {
+    if (!this.isRoomHost) return;
+    this.isRoomHost = false;
+    try { this.destroyPeer(); } catch (e) {}
+    try { this.initPeerSync(); } catch (e) {}
+    this.sendHeartbeat();
+  }
+
+  reconcileHostRole(p) {
+    if (!p || !p.host || p.id === this.playerId) return;
+    this.hostSeenAt = Date.now();
+    if (this.isRoomHost && String(p.id) < String(this.playerId)) this.stepDownFromHost();
+  }
+
+  async shareReplayImage() {
+    if (!window.hotspotReplay || typeof window.hotspotReplay.exportReplayImage !== 'function') {
+      this.notify('Replay image is not available on this phone.');
+      return;
+    }
+    let blob = null;
+    try { blob = await window.hotspotReplay.exportReplayImage(); } catch (e) { blob = null; }
+    if (!blob) { this.notify('Could not make a replay image.'); return; }
+
+    const file = new File([blob], 'hotspot-replay.png', { type: 'image/png' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: 'HOTSPOT replay', text: 'Hunt replay' });
+        return;
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;
+      }
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'hotspot-replay.png';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2500);
+    this.toast('Replay image saved');
+  }
+
   updateSeasonStatsDisplay() {
     try {
       const stats = JSON.parse(localStorage.getItem('hotspot_stats') || '{"totalHunts":0,"fastestTagSec":9999,"longestHideSec":0}');
@@ -3996,6 +4442,7 @@ setTimeout(() => {
   try { if (app.loadSavedName()) app.fillNameInputs(); } catch (e) {}
   try { app.initLifecycle(); } catch (e) {}
   try { if (localStorage.getItem('hotspot_muted') === '1') app.toggleSound(true); } catch (e) {}
+  try { app.applyBatterySaver(app.batterySaver, true); } catch (e) {}
   try {
     window.addEventListener('online', () => app.refreshTransportStatus());
     window.addEventListener('offline', () => app.refreshTransportStatus());

@@ -1,19 +1,28 @@
-// HOTSPOT Service Worker v3.5.4 — PWA shell
+// HOTSPOT Service Worker v3.6.0 — PWA shell
 //
-// This app is useless without a network (it syncs live positions between
-// phones), so there is no meaningful offline mode to precache for. The previous
-// version precached unversioned paths like './app.js' while the page actually
-// requests './app.js?v=2.6.4' — different cache keys, so the fallback never
-// matched. The precache was dead weight that could only ever serve stale code.
-//
-// What remains is what is actually wanted: a registered worker so the app is
-// installable to the home screen, network-first for everything, and a
-// version-scoped cache used only when the network fails outright.
-const VERSION = 'v3.5.4';
+// Chrome, Edge and Android install a PWA only when a service worker with a
+// fetch handler is registered and controlling the page. This worker is
+// network-first: the hunt needs a live connection, and the cache is only a
+// fallback if the network fails outright. Cache keys include the request URL
+// so a versioned asset cannot be served as a different build.
+const VERSION = 'v3.6.0';
 const CACHE_NAME = 'hotspot-' + VERSION;
+const SHELL = [
+  '/',
+  '/index.html',
+  '/manifest.json',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/apple-touch-icon-180.png',
+  '/favicon-32.png'
+];
 
-self.addEventListener('install', () => {
-  self.skipWaiting();
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME)
+      .then((cache) => cache.addAll(SHELL).catch(() => {}))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', (event) => {
@@ -35,6 +44,14 @@ function isPinnedLibrary(url) {
   if (url.hostname === 'unpkg.com' || url.hostname === 'cdn.jsdelivr.net') return /@\d/.test(url.pathname);
   if (url.hostname === 'www.gstatic.com') return url.pathname.startsWith('/firebasejs/');
   return false;
+}
+
+function offlineFallback(req) {
+  return caches.match(req).then((cached) => {
+    if (cached) return cached;
+    if (req.mode === 'navigate') return caches.match('/index.html').then((page) => page || caches.match('/'));
+    return new Response('', { status: 503, statusText: 'Offline' });
+  }).then((res) => res || new Response('', { status: 503, statusText: 'Offline' }));
 }
 
 self.addEventListener('fetch', (event) => {
@@ -61,6 +78,6 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req))
+      .catch(() => offlineFallback(req))
   );
 });
